@@ -242,6 +242,12 @@ internal sealed class EnemySync {
     private static readonly System.Reflection.FieldInfo BattleSceneField = typeof(HealthManager).GetField("battleScene",
         System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
 
+    private static readonly System.Reflection.FieldInfo SendKilledToField = typeof(HealthManager).GetField("sendKilledTo",
+        System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+
+    private static readonly System.Reflection.FieldInfo SendKilledToObjectField = typeof(HealthManager).GetField("sendKilledToObject",
+        System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+
     /// <summary>Cambio de estado pendiente de una FSM (privado en PlayMaker): se anula al retener el despertar.</summary>
     private static readonly System.Reflection.FieldInfo SwitchToStateField = typeof(HutongGames.PlayMaker.Fsm).GetField(
         "switchToState", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
@@ -1326,7 +1332,8 @@ internal sealed class EnemySync {
                 // Con el tipo de ataque que lo mató (en el número, que en una muerte no se usaba): las muertes por
                 // salpicadura o por el agua de la Ciudad no sueltan geo y las de ácido, agua o hechizo dejan otro cadáver
                 _healthOut.Add((enemy.Id, HealthKind.Died, (int) enemy.KilledBy));
-                if (enemy.StaysDead && !enemy.Spawned && !enemy.Created && !RepeatsEveryVisit(_scene)) {
+                if (enemy.StaysDead && !enemy.Spawned && !enemy.Created && !RepeatsEveryVisit(_scene) &&
+                    !IsArenaEnemy(enemy.Health)) {
                     _killedOut.Add(enemy.Id);
                 }
             } else if (enemy.Health.hp != enemy.LastHp || snapshot) {
@@ -1530,6 +1537,43 @@ internal sealed class EnemySync {
     /// jaula) no aparecían y la oleada 46 de Oro esperaba para siempre a uno que el host daba por muerto.
     /// </summary>
     private static bool RepeatsEveryVisit(string scene) => scene.StartsWith("Room_Colosseum_", StringComparison.Ordinal);
+
+    private static bool HasBattleControl(GameObject go) =>
+        go != null && FSMUtility.LocateFSM(go, "Battle Control") != null;
+
+    /// <summary>
+    /// Si el enemigo pertenece a una arena de oleadas (<c>battleScene</c> en su <see cref="HealthManager"/>,
+    /// <c>sendKilledTo</c> hacia un controlador <c>Battle Control</c>, o colgado de un objeto con <c>Battle Control</c>).
+    /// Estos enemigos no quedan muertos entre visitas ni guardan estado semipersistente: si alguien recarga la sala o
+    /// vuelve sin descansar (o un enemigo fuera de la arena comparte nombre en la misma sala, como <c>Garden Zombie</c>
+    /// en <c>Fungus3_10</c>), aparecerían ya muertos sin descontar <c>Battle Enemies</c> y bloquearían la oleada.
+    /// </summary>
+    private static bool IsArenaEnemy(HealthManager health) {
+        if (health == null) {
+            return false;
+        }
+
+        if (BattleSceneField?.GetValue(health) is GameObject battle && battle != null) {
+            return true;
+        }
+
+        if (SendKilledToField?.GetValue(health) is GameObject killed && HasBattleControl(killed) ||
+            SendKilledToObjectField?.GetValue(health) is GameObject killedObj && HasBattleControl(killedObj)) {
+            return true;
+        }
+
+        for (var parent = health.transform.parent; parent != null; parent = parent.parent) {
+            if (HasBattleControl(parent.gameObject)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsSemiPersistentArenaEnemy(PersistentBoolItem item) =>
+        item != null && (item.semiPersistent || item.persistentBoolData is { semiPersistent: true }) &&
+        IsArenaEnemy(item.GetComponent<HealthManager>());
 
     private void RememberDead(string scene, List<uint> ids) {
         if (!_deadByScene.TryGetValue(scene, out var dead)) {
@@ -1931,7 +1975,7 @@ internal sealed class EnemySync {
             Collider = health.GetComponent<Collider2D>(),
             Damage = health.GetComponent<DamageHero>(),
             LastHp = health.hp,
-            StaysDead = health.GetComponent<PersistentBoolItem>() != null
+            StaysDead = health.GetComponent<PersistentBoolItem>() != null && !IsArenaEnemy(health)
         };
         enemy.ScannedAt = Time.unscaledTime;
         _enemies.Add(enemy);
@@ -7810,6 +7854,10 @@ internal sealed class EnemySync {
                     return;
                 }
 
+                if (IsArenaEnemy(self)) {
+                    enemy.StaysDead = false;
+                }
+
                 enemy.KilledBy = attackType;
             }
 
@@ -7985,6 +8033,25 @@ internal sealed class EnemySync {
         On.GameManager.ResetSemiPersistentItems += (orig, self) => {
             orig(self);
             _active?.OnLocalRest();
+        };
+
+        // Enemigos semipersistentes de una arena de oleadas (`Battle Scene`): si se recarga la sala o se vuelve sin
+        // descansar (o un enemigo fuera de la arena comparte nombre en la misma sala, como `Garden Zombie` en `Fungus3_10`),
+        // `PersistentBoolItem` los marcaba muertos al cargar sin descontar `Battle Enemies` y la oleada quedaba bloqueada
+        // para siempre (como el juego ya evita en `COLOSSEUM`).
+        On.PersistentBoolItem.Start += (orig, self) => {
+            if (_active?._session != null && IsSemiPersistentArenaEnemy(self)) {
+                return;
+            }
+
+            orig(self);
+        };
+        On.PersistentBoolItem.SaveState += (orig, self) => {
+            if (_active?._session != null && IsSemiPersistentArenaEnemy(self)) {
+                return;
+            }
+
+            orig(self);
         };
 
         // SetBenchRespawn no es descansar: lo llaman los puntos de reaparición al cruzarlos (`RespawnTrigger`), y estaba
